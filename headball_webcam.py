@@ -27,6 +27,7 @@ import pygame
 
 import base_dados as bd      # contas, histórico e estatísticas (SQLite)
 import powerups as pw        # power-ups durante a partida
+import loja                   # moedas, camisolas e bolas (skins)
 import clima as cl           # chuva, trovoada, neve e calor
 
 try:
@@ -69,7 +70,8 @@ KICK_COOLDOWN = 8
 MATCH_TIME = 60
 STUCK_FRAMES = 180             # bola presa entre os dois jogadores durante 3 s -> bola ao ar
 JUMPBALL_FRAMES = 180          # contagem regressiva de 3 s antes de lançar a bola
-HEAD_PIXEL = 2        # pixelização das cabeças da webcam (1 = suave ... 4 = como o cenário)
+HEAD_PIXEL = 3        # pixelização das cabeças da webcam (1 = suave ... 4 = como o cenário)
+HEAD_ESTILO = "tema"   # "tema" = pixel art com a paleta do jogo; "foto" = só pixelizada, com as cores da foto
 PORT_SIZE = 52        # tamanho dos retratos no ecrã
 
 HEAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "heads")
@@ -190,6 +192,16 @@ def probe_camera(index, backend):
     return None
 
 
+def backends_da_plataforma():
+    """Backends do OpenCV para cada sistema. Antes só havia os do Windows, por isso no Linux
+    o jogo não encontrava nenhuma câmara."""
+    if sys.platform.startswith("win"):
+        return (cv2.CAP_DSHOW, cv2.CAP_MSMF)
+    if sys.platform == "darwin":
+        return (cv2.CAP_AVFOUNDATION, cv2.CAP_ANY)
+    return (cv2.CAP_V4L2, cv2.CAP_ANY)
+
+
 def find_cameras():
     """Lista as câmaras [{'index','backend','name'}] usando o backend que encontrar mais."""
     global ENUM_ERR
@@ -207,8 +219,10 @@ def find_cameras():
     if ENUM_ERR:
         print("[aviso] nomes das câmaras indisponíveis:", ENUM_ERR)
     if not found:
-        for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
+        for backend in backends_da_plataforma():
             for i in range(10):
+                if sys.platform.startswith("linux") and not os.path.exists(f"/dev/video{i}"):
+                    continue                                    # no Linux as câmaras são ficheiros /dev/videoN
                 cap = probe_camera(i, backend)
                 if cap is not None:
                     cap.release()
@@ -258,7 +272,8 @@ def capture_head(screen, clock, font, slot):
 
 
 def _capture_head(screen, clock, font, slot):
-    """Mostra a webcam; TAB troca de câmara, ESPAÇO tira a foto, ESC cancela."""
+    """Abre a webcam. ESPAÇO começa uma contagem 3-2-1 e tira a foto; depois vês como a cara fica no jogo
+    e confirmas com ENTER (ou repetes com R). TAB troca de câmara e ESC cancela."""
     global _CAP, _CAMERAS, CAM_INDEX
     if _CAMERAS is None:
         screen.fill((20, 22, 30))
@@ -268,7 +283,7 @@ def _capture_head(screen, clock, font, slot):
         _CAMERAS = find_cameras()
     cams = _CAMERAS
     if not cams:
-        return import_head_from_file(slot, load_cascade())
+        return "Não encontrei nenhuma câmara. Liga a webcam e tenta outra vez."
     cap, pos, skipped = open_from(CAM_INDEX % len(cams), cams)
     _CAP = cap
     if cap is None:
@@ -277,16 +292,21 @@ def _capture_head(screen, clock, font, slot):
     status = ("Sem imagem: " + ", ".join(skipped)) if skipped else ""
     cascade = load_cascade()
     face, last, n = None, None, 0
+    fase, contagem, foto, previa, original = "ver", 0, None, None, None     # ver -> contagem -> revisao
+    f_grande = pygame.font.Font(None, 220)
+    f_media = pygame.font.Font(None, 30)
     while True:
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 cap.release()
                 pygame.quit()
                 sys.exit()
-            if e.type == pygame.KEYDOWN:
-                if e.key == pygame.K_ESCAPE:
-                    return "Captura cancelada."
-                if e.key == pygame.K_TAB:                       # próxima câmara
+            if e.type != pygame.KEYDOWN:
+                continue
+            if e.key == pygame.K_ESCAPE:
+                return "Captura cancelada."
+            if fase == "ver":
+                if e.key == pygame.K_TAB and len(cams) > 1:     # próxima câmara
                     cap.release()
                     cap, pos, skipped = open_from((pos + 1) % len(cams), cams)
                     _CAP = cap
@@ -295,19 +315,34 @@ def _capture_head(screen, clock, font, slot):
                     CAM_INDEX = pos
                     save_cam_index()
                     face, last = None, None
-                    if len(cams) == 1:
-                        status = "Só foi encontrada 1 câmara."
-                    else:
-                        status = ("Sem imagem: " + ", ".join(skipped)) if skipped else ""
-                if e.key == pygame.K_f:                         # foto de um ficheiro
-                    cap.release()
-                    return import_head_from_file(slot, cascade)
-                if e.key == pygame.K_SPACE and last is not None:
-                    save_png(HEAD_PATHS[slot], make_head_png(last, face))
+                    status = ("Sem imagem: " + ", ".join(skipped)) if skipped else ""
+                elif e.key in (pygame.K_SPACE, pygame.K_RETURN) and last is not None:
+                    fase, contagem = "contagem", 90             # 3 segundos a 30 imagens por segundo
+            elif fase == "revisao":
+                if e.key in (pygame.K_RETURN, pygame.K_SPACE):
+                    save_png(HEAD_PATHS[slot], foto)
                     save_cam_index()
                     return "Foto guardada!"
+                if e.key == pygame.K_r:
+                    fase = "ver"
+
+        if fase == "revisao":                                   # mostra a foto e a cara como vai ficar no jogo
+            screen.fill((20, 22, 30))
+            screen.blit(original, original.get_rect(center=(W // 2 - 230, H // 2 - 10)))
+            grande = pygame.transform.scale(previa, (4 * HEAD_R * 2 // 2 * 1, 4 * HEAD_R * 2 // 2 * 1))
+            draw_head(screen, grande, W // 2 + 230, H // 2 - 10)
+            t = f_media.render(f"Jogador {slot + 1}: gostas? ENTER guarda  ·  R repete  ·  ESC cancela", True, (255, 255, 255))
+            screen.blit(t, t.get_rect(center=(W // 2, 40)))
+            for cx, txt in ((W // 2 - 230, "foto"), (W // 2 + 230, "no jogo")):
+                tt = font.render(txt, True, (140, 200, 255))
+                screen.blit(tt, tt.get_rect(center=(cx, H // 2 + 150)))
+            pygame.display.flip()
+            clock.tick(30)
+            continue
+
         ok, frame = cap.read()
         if not ok:
+            clock.tick(30)
             continue
         frame = cv2.flip(frame, 1)  # espelho, como uma selfie
         last = frame
@@ -317,6 +352,17 @@ def _capture_head(screen, clock, font, slot):
             face = max(faces, key=lambda f: f[2] * f[3]) if len(faces) else None
         n += 1
 
+        if fase == "contagem":
+            contagem -= 1
+            if contagem <= 0:                                   # BUM: tira a foto
+                foto = make_head_png(frame, face)
+                rgba = cv2.cvtColor(foto, cv2.COLOR_BGRA2RGBA)
+                sup = pygame.image.frombuffer(rgba.tobytes(), (256, 256), "RGBA").convert_alpha()
+                original = pygame.transform.smoothscale(sup, (2 * HEAD_R * 2, 2 * HEAD_R * 2))
+                previa = pixelate_head(sup, 2 * HEAD_R)
+                fase = "revisao"
+                continue
+
         screen.fill((20, 22, 30))
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         surf = pygame.image.frombuffer(rgb.tobytes(), (rgb.shape[1], rgb.shape[0]), "RGB")
@@ -325,34 +371,82 @@ def _capture_head(screen, clock, font, slot):
         cx, cy, sz = crop_box(frame, face)
         pygame.draw.circle(screen, (60, 255, 120) if face is not None else (255, 200, 60),
                            (int(ox + cx), int(oy + cy)), sz // 2, 3)
-        txt = f"Cabeça do Jogador {slot + 1}: enquadra a cara e carrega ESPAÇO (ESC cancela)"
-        screen.blit(font.render(txt, True, (255, 255, 255)), (W // 2 - 380, 20))
-        txt2 = f"{cams[pos]['name']}  ({pos + 1}/{len(cams)})  -  TAB para trocar de câmara"
-        screen.blit(font.render(txt2, True, (140, 200, 255)), (W // 2 - 380, 52))
+        if fase == "contagem":
+            num = f_grande.render(str((contagem + 29) // 30), True, (255, 255, 255))
+            sombra = f_grande.render(str((contagem + 29) // 30), True, (20, 16, 32))
+            screen.blit(sombra, sombra.get_rect(center=(W // 2 + 4, H // 2 + 4)))
+            screen.blit(num, num.get_rect(center=(W // 2, H // 2)))
+            texto = "Olha para a câmara!"
+        else:
+            texto = f"Jogador {slot + 1}: põe a cara no círculo e carrega ESPAÇO"
+        t = f_media.render(texto, True, (255, 255, 255))
+        screen.blit(t, t.get_rect(center=(W // 2, 30)))
+        if len(cams) > 1:
+            t2 = font.render(f"{cams[pos]['name']}  ({pos + 1}/{len(cams)})  ·  TAB troca de câmara  ·  ESC cancela",
+                             True, (140, 200, 255))
+        else:
+            t2 = font.render("ESC cancela", True, (140, 200, 255))
+        screen.blit(t2, t2.get_rect(center=(W // 2, 62)))
         if status:
-            screen.blit(font.render(status, True, (255, 170, 80)), (W // 2 - 380, 84))
-        if ENUM_ERR:
-            screen.blit(pygame.font.Font(None, 22).render(
-                "Sem nomes de câmaras: " + ENUM_ERR[:90], True, (255, 170, 80)), (W // 2 - 380, 116))
-        screen.blit(font.render("F = escolher uma foto de um ficheiro (ex.: tirada com a app Câmara)",
-                                True, (140, 200, 255)), (W // 2 - 380, H - 80))
-        if face is None:
+            screen.blit(font.render(status, True, (255, 170, 80)), (W // 2 - 380, 90))
+        if face is None and fase == "ver":
             aviso = ("Cara não detetada - vou usar o centro da imagem" if cascade is not None
                      else "Sem deteção automática: põe a cara no centro do círculo")
-            screen.blit(font.render(aviso, True, (255, 200, 60)), (W // 2 - 260, H - 45))
+            t3 = font.render(aviso, True, (255, 200, 60))
+            screen.blit(t3, t3.get_rect(center=(W // 2, H - 40)))
         pygame.display.flip()
         clock.tick(30)
 
 
 # ---------------------------------------------------------------- cabeças (pixel art)
+# Paleta do jogo: tons de pele, cabelos, contornos e algumas cores vivas. As cores da foto são trocadas
+# pela cor mais próxima desta lista, e é isso que dá o ar de pixel art do jogo.
+PALETA_CABECA = [
+    (20, 16, 32), (45, 32, 70), (60, 40, 30), (95, 62, 42), (125, 82, 52), (165, 112, 72),
+    (110, 70, 55), (150, 100, 75), (190, 135, 100), (222, 178, 140), (245, 205, 160), (252, 226, 196),
+    (240, 200, 70), (205, 155, 60), (150, 150, 160), (225, 225, 230), (250, 250, 250),
+    (150, 40, 40), (226, 60, 60), (40, 110, 230), (30, 60, 140), (60, 170, 90), (30, 100, 60),
+    (255, 230, 80), (110, 70, 170), (90, 90, 110), (60, 60, 80), (255, 140, 30),
+]
+
+
+def paleta_do_jogo(rgb):
+    """Troca cada pixel pela cor mais próxima da paleta do jogo (rgb: matriz largura x altura x 3)."""
+    pal = np.array(PALETA_CABECA, dtype=np.int32)
+    pesos = np.array([2, 4, 3], dtype=np.int32)                    # o olho distingue mais o verde do que o azul
+    flat = rgb.reshape(-1, 3).astype(np.int32)
+    dist = (((flat[:, None, :] - pal[None, :, :]) ** 2) * pesos).sum(axis=2)
+    return pal[dist.argmin(axis=1)].reshape(rgb.shape).astype(np.uint8)
+
+
+def afiar(img, forca=1.0):
+    """Realça os contornos (olhos, boca, cabelo) antes de pixelizar, para a cara não ficar esborratada."""
+    w, h = img.get_size()
+    borrado = pygame.transform.smoothscale(pygame.transform.smoothscale(img, (max(1, w // 8), max(1, h // 8))), (w, h))
+    a = pygame.surfarray.array3d(img).astype(np.float32)
+    b = pygame.surfarray.array3d(borrado).astype(np.float32)
+    saida = img.copy()
+    pygame.surfarray.pixels3d(saida)[:] = np.clip(a + forca * (a - b), 0, 255).astype(np.uint8)
+    return saida
+
+
 def pixelate_head(img, size):
-    """Foto -> sprite quadrado 'size' com pixéis de HEAD_PIXEL, paleta reduzida e borda nítida."""
+    """Foto -> sprite quadrado 'size' em pixel art: pixéis grandes, cores da paleta do jogo e bordo nítido."""
     base = max(8, size // HEAD_PIXEL)
+    if np is not None and HEAD_ESTILO == "tema":
+        try:
+            img = afiar(img)
+        except Exception:
+            pass
     small = pygame.transform.smoothscale(img, (base, base)).convert_alpha()
     if np is not None:
         try:
             rgb = pygame.surfarray.pixels3d(small)
-            rgb[:] = (rgb // 16) * 16 + 8              # 16 níveis por canal
+            if HEAD_ESTILO == "tema":
+                realce = np.clip((rgb.astype(np.float32) - 128) * 1.25 + 128, 0, 255)   # um pouco mais de contraste
+                rgb[:] = paleta_do_jogo(realce.astype(np.uint8))
+            else:
+                rgb[:] = (rgb // 16) * 16 + 8              # 16 níveis por canal
             del rgb
             if HEAD_PIXEL > 1:
                 alpha = pygame.surfarray.pixels_alpha(small)
@@ -512,6 +606,7 @@ class Leg:
 class Player:
     def __init__(self, slot, x, facing, head):
         self.slot, self.start_x, self.start_facing, self.head = slot, x, facing, head
+        self.kit = None                  # cores da camisola em uso (loja.cores_camisola); None = a da equipa
         self.reset()
 
     def reset(self):
@@ -1512,6 +1607,34 @@ def make_backgrounds():
 
 
 STADIUM_FILE = os.path.join(HEAD_DIR, "estadio.txt")
+POWERUPS_FILE = os.path.join(HEAD_DIR, "powerups.txt")
+
+
+def load_powerups():
+    """True = power-ups ligados (por omissão). A escolha fica guardada entre sessões."""
+    try:
+        with open(POWERUPS_FILE) as fh:
+            return fh.read().strip() != "0"
+    except Exception:
+        return True
+
+
+def save_powerups(ligados):
+    try:
+        with open(POWERUPS_FILE, "w") as fh:
+            fh.write("1" if ligados else "0")
+    except OSError:
+        pass
+
+
+# Menus: (texto, tecla que ativa). As teclas antigas continuam a funcionar como atalhos.
+MENU_PRINCIPAL = [("Jogar contra o bot", pygame.K_1), ("2 jogadores", pygame.K_2), ("Competitivo", pygame.K_3),
+                  ("Loja", pygame.K_l), ("Histórico", pygame.K_h), ("Estatísticas", pygame.K_e),
+                  ("Opções", pygame.K_o), ("Sair", pygame.K_ESCAPE)]
+OPCOES = [("Clima", pygame.K_t), ("Power-ups", pygame.K_p), ("Estádio", pygame.K_b),
+          ("Tirar foto do Jogador 1", pygame.K_c), ("Tirar foto do Jogador 2", pygame.K_v),
+          ("Apagar fotos", pygame.K_x), ("Mudar de jogador", pygame.K_n), ("Controlos", pygame.K_TAB),
+          ("Voltar", None)]
 
 
 def load_stadium_index():
@@ -1597,6 +1720,8 @@ def draw_leg(low, p, leg, team):
     pygame.draw.line(low, OUTLINE, h, k, 5)
     pygame.draw.line(low, OUTLINE, k, f, 5)
     pygame.draw.line(low, SKIN_LEG, h, k, 3)
+    meio = (round(h[0] + (k[0] - h[0]) * 0.55), round(h[1] + (k[1] - h[1]) * 0.55))
+    pygame.draw.line(low, team["shorts"], h, meio, 3)             # calções: aparecem na coxa
     pygame.draw.line(low, team["sock"], k, f, 3)
     bx = f[0] - 3 + (1 if p.facing == 1 else -1)
     by = f[1] - 2
@@ -1612,10 +1737,12 @@ def draw_arm(low, p, leg, team):
     ey = sy + math.cos(ang) * 7
     pygame.draw.line(low, OUTLINE, (sx, sy), (round(ex), round(ey)), 4)
     pygame.draw.line(low, SKIN_LEG, (sx, sy), (round(ex), round(ey)), 2)
+    manga = (round(sx + (ex - sx) * 0.6), round(sy + (ey - sy) * 0.6))
+    pygame.draw.line(low, team["shirt"], (sx, sy), manga, 3)       # manga: aparece ao lado da cabeça
 
 
 def draw_player(low, p):
-    team = TEAMS[p.slot]
+    team = p.kit or TEAMS[p.slot]
     gl = I(GROUND)
     feet_gap = GROUND - (p.y + HEAD_R + BODY_H)
     sw = max(10, int(30 - feet_gap / 10))
@@ -1623,16 +1750,23 @@ def draw_player(low, p):
     draw_leg(low, p, p.legs[1], team)
     draw_arm(low, p, p.legs[1], team)
     top = I(p.y + HEAD_R - 8)
-    bot = I(p.y + HEAD_R + HIP_DY + 4)
+    bot = I(p.y + HEAD_R + HIP_DY + 12)                         # tronco um pouco mais comprido: a camisola vê-se melhor
     body = pygame.Rect(I(p.x) - 5, top, 10, bot - top)
     pygame.draw.rect(low, OUTLINE, body.inflate(2, 2))
     pygame.draw.rect(low, team["shirt"], body)
     pygame.draw.rect(low, team["shorts"], (body.x, body.bottom - 3, body.w, 3))
+    padrao, cor2 = team.get("padrao", "liso"), team.get("shirt2", team["shirt"])
+    if padrao == "listas":                                       # duas riscas verticais
+        for dx in (2, 6):
+            pygame.draw.rect(low, cor2, (body.x + dx, body.y, 2, body.h - 3))
+    elif padrao == "faixa":                                      # faixa horizontal ao peito
+        pygame.draw.rect(low, cor2, (body.x, body.y + max(1, (body.h - 3) // 2 - 1), body.w, 3))
     draw_leg(low, p, p.legs[0], team)
     draw_arm(low, p, p.legs[0], team)
 
 
-def draw_ball(low, b):
+def draw_ball(low, b, skin=None):
+    fill, spots = (skin["fill"], skin["spots"]) if skin else (WHITE, OUTLINE)
     gl = I(GROUND)
     h = GROUND - (b.y + BALL_R)
     sw = max(4, int(12 - h / 40))
@@ -1640,11 +1774,11 @@ def draw_ball(low, b):
     c = (I(b.x), I(b.y))
     r = max(3, BALL_R // PX - 1)
     pygame.draw.circle(low, OUTLINE, c, r + 1)
-    pygame.draw.circle(low, WHITE, c, r)
+    pygame.draw.circle(low, fill, c, r)
     for k in range(3):
         a = b.ang + k * 2.094
         px, py = c[0] + math.cos(a) * r * 0.6, c[1] + math.sin(a) * r * 0.6
-        pygame.draw.rect(low, OUTLINE, (round(px) - 1, round(py) - 1, 2, 2))
+        pygame.draw.rect(low, spots, (round(px) - 1, round(py) - 1, 2, 2))
 
 
 def spawn(parts, x, y, n, colors, spread, up, life, size=1, grav=0.25):
@@ -1811,11 +1945,15 @@ def read_inputs(keys, pad_states, mode):
 class Match:
     """Toda a lógica de uma partida (sem desenho), para ser fácil de testar."""
 
-    def __init__(self, mode, heads, nivel=1, nomes=("Jogador 1", "Jogador 2"), clima="aleatorio"):
+    def __init__(self, mode, heads, nivel=1, nomes=("Jogador 1", "Jogador 2"), clima="aleatorio",
+                 kits=(None, None), bola=None, powerups=True):
         """mode: 1 = contra o bot, 2 = dois jogadores, 3 = competitivo (bot do nível indicado)."""
         self.mode, self.nivel = mode, nivel
         self.p1 = Player(0, W * 0.25, 1, heads[0])
         self.p2 = Player(1, W * 0.75, -1, heads[1])
+        self.p1.kit, self.p2.kit = kits                         # skins da loja (None = as cores normais)
+        self.bola = bola                                        # item da loja; None = bola clássica
+        self.powerups = powerups                                # False = modo sem power-ups
         self.ball = Ball()
         self.score = [0, 0]
         self.bot = nivel_bot(nivel if mode == 3 else 2)          # o modo 1 usa sempre o bot "Amador"
@@ -1868,7 +2006,7 @@ class Match:
                     spawn(self.parts, x, GROUND - 4, 14, [(255, 120, 30), (255, 210, 60), (90, 80, 80)], 2.5, 5, 22, 1, -0.05)
                 elif tipo == "chapinhar":
                     spawn(self.parts, x, GROUND - 2, 4, [(140, 190, 255), (210, 230, 255)], 2.5, 3, 14, 1, 0.25)
-        if self.jumpball == 0:
+        if self.jumpball == 0 and self.powerups:
             apanhado = pw.passo_powerups(self.pw, (p1, p2), XMIN, XMAX, GROUND - BODY_H - HEAD_R + 10)
             if apanhado:
                 quem, texto = apanhado
@@ -1894,6 +2032,8 @@ class Match:
                 t, imp = resolve_ball(ball, (p1, p2))
                 touched = {k: touched[k] or t[k] for k in touched}
                 impact = max(impact, imp)
+            if self.bola and self.bola.get("rasto") and random.random() < 0.5 and abs(ball.vx) + abs(ball.vy) > 4:
+                spawn(self.parts, ball.x, ball.y, 1, self.bola["rasto"], 1.2, 0.5, 16, 1, -0.02)   # rasto das bolas especiais
             if ball.bounce > 6:
                 spawn(self.parts, ball.x, GROUND - 2, 6, [(200, 230, 190), (150, 200, 150)], 2.5, 2.5, 12, 1, 0.15)
             if impact > 9:
@@ -2118,6 +2258,48 @@ def draw_estatisticas(low, fn, nome, est, top):
     ptext(low, fn["sm"], "ESC  voltar", LW // 2, 148, WHITE)
 
 
+def draw_loja(low, fn, moedas, cat, itens, sel, msg, cabeca, heads_draw, tick):
+    """Ecrã da loja: lista à esquerda e, à direita, um jogador e uma bola com o item escolhido."""
+    painel(low, 8, 3, LW - 16, 154, 215)
+    ptext(low, fn["big"], "LOJA", 44, 15, (255, 230, 80))
+    ptext(low, fn["mid"], f"{moedas} moedas", LW - 16, 15, (255, 230, 80), align="right")
+    for k, (c, t) in enumerate((("camisola", "CAMISOLAS"), ("bola", "BOLAS"))):
+        x = 48 + k * 70
+        ptext(low, fn["sm"], t, x, 32, WHITE if c == cat else (140, 150, 190))
+        if c == cat:
+            pygame.draw.rect(low, (255, 230, 80), (x - 28, 37, 56, 1))
+    cores_estado = {"em uso": (150, 230, 160), "teu": (200, 200, 200)}
+    for r, it in enumerate(itens):
+        y = 47 + r * 11
+        if r == sel:
+            pygame.draw.rect(low, (60, 70, 130), (14, y - 5, 148, 10))
+        ptext(low, fn["sm"], it["nome"], 18, y, WHITE, align="left", shadow=False)
+        if it["estado"] == "comprar":
+            cor = (255, 230, 80) if it["preco"] <= moedas else (255, 130, 130)
+            ptext(low, fn["sm"], str(it["preco"]), 158, y, cor, align="right", shadow=False)
+        else:
+            ptext(low, fn["sm"], it["estado"].upper(), 158, y, cores_estado[it["estado"]], align="right", shadow=False)
+    escolhido = itens[sel]
+    pv = Player(0, 100 * PX, 1, cabeca)                          # jogador de demonstração, desenhado à parte e ampliado 2x
+    if cat == "camisola":
+        pv.kit = loja.cores_camisola(escolhido["id"], TEAMS[0])
+    tmp = pygame.Surface((LW, LH), pygame.SRCALPHA)
+    draw_player(tmp, pv)
+    bola = Ball()
+    bola.x, bola.y, bola.ang = pv.x + 62, GROUND - BALL_R, tick * 0.03
+    draw_ball(tmp, bola, escolhido if cat == "bola" else None)
+    y0 = I(pv.y + HEAD_R) - 2
+    y1 = I(GROUND) + 4
+    grande = pygame.transform.scale(tmp.subsurface(pygame.Rect(86, y0, 44, y1 - y0)).copy(), (88, 2 * (y1 - y0)))
+    topo = 143 - grande.get_height()
+    low.blit(grande, (215 - 28, topo))
+    cab = pygame.transform.scale(cabeca, (4 * HEAD_R, 4 * HEAD_R))
+    heads_draw.append((cab, 215 * PX, (topo + 4) * PX - 2 * HEAD_R, False))
+    ptext(low, fn["sm"], escolhido["nome"], 215, 47, (255, 230, 80))
+    ptext(low, fn["sm"], msg or "ENTER escolher   TAB trocar   ESC voltar", LW // 2, 148,
+          (255, 240, 120) if msg else WHITE)
+
+
 def main():
     pygame.init()
     screen = pygame.display.set_mode((W, H), pygame.SCALED)    # SCALED: o ecrã inteiro mantém as proporções
@@ -2137,6 +2319,7 @@ def main():
 
     try:                                                        # base de dados das contas
         conn = bd.ligar()
+        loja.criar_tabelas(conn)
         conta = bd.ultimo_jogador(conn)
     except Exception as erro:                                   # sem base de dados o jogo funciona na mesma
         conn, conta = None, None
@@ -2147,15 +2330,29 @@ def main():
     hist, est, top = [], None, []
     resumo, nivel = None, 1                                     # resultado da última partida e nível competitivo
     pts = None                                                  # pontos do jogador (lidos da base de dados quando mudam)
+    moedas = 0                                                  # moedas do jogador (idem)
+    loja_cat, loja_sel, loja_msg = "camisola", 0, ""             # ecrã da loja
+    menu_sel, opc_sel, volta_controls = 0, 0, "menu"            # menus: linha escolhida
+    powerups_on = load_powerups()
     clima_modo = "aleatorio"                                    # clima das partidas (tecla T no menu)
     m = None
     tick = 0
     teclas_menu = {pygame.K_ESCAPE, pygame.K_c, pygame.K_v, pygame.K_b, pygame.K_TAB, pygame.K_x, pygame.K_F11,
-                   pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_h, pygame.K_e, pygame.K_n, pygame.K_t}
+                   pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_h, pygame.K_e, pygame.K_n, pygame.K_t, pygame.K_l,
+                   pygame.K_o, pygame.K_p, pygame.K_UP, pygame.K_DOWN, pygame.K_LEFT, pygame.K_RIGHT, pygame.K_RETURN}
 
     def nova_partida(modo, n=1):
         nome = conta[1] if conta else "Jogador 1"
-        return Match(modo, heads, n, (nome, "Jogador 2"), clima_modo)
+        k1, b = "classica", "classica"
+        if conn is not None and conta:                          # skins que o jogador tem em uso
+            try:
+                k1, b = loja.equipado(conn, conta[0], "camisola"), loja.equipado(conn, conta[0], "bola")
+            except Exception as erro:
+                print("Não foi possível ler as skins:", erro)
+        c1 = loja.cores_camisola(k1, TEAMS[0])
+        c2 = loja.cores_camisola(loja.kit_adversario(c1, TEAMS[1]), TEAMS[1])
+        return Match(modo, heads, n, (nome, "Jogador 2"), clima_modo, kits=(c1, c2), bola=loja.item("bola", b),
+                     powerups=powerups_on)
 
     while True:
         pads.update(tick)
@@ -2190,7 +2387,24 @@ def main():
             key = e.key if e.type == pygame.KEYDOWN else pads.event_key(e, state)
             if key is None:
                 continue
-            if state == "menu":
+            if state == "menu" and key in (pygame.K_UP, pygame.K_DOWN):
+                menu_sel, msg = (menu_sel + (1 if key == pygame.K_DOWN else -1)) % len(MENU_PRINCIPAL), ""
+                continue
+            if state == "menu" and key == pygame.K_RETURN:
+                key = MENU_PRINCIPAL[menu_sel][1]
+            if state == "opcoes":
+                if key in (pygame.K_UP, pygame.K_DOWN):
+                    opc_sel, msg = (opc_sel + (1 if key == pygame.K_DOWN else -1)) % len(OPCOES), ""
+                    continue
+                if key == pygame.K_ESCAPE:
+                    state, msg = "menu", ""
+                    continue
+                if key in (pygame.K_RETURN, pygame.K_RIGHT, pygame.K_LEFT):
+                    key = OPCOES[opc_sel][1]
+                    if key is None:                              # "Voltar"
+                        state, msg = "menu", ""
+                        continue
+            if state in ("menu", "opcoes"):
                 if key == pygame.K_ESCAPE:
                     pygame.quit()
                     sys.exit()
@@ -2203,7 +2417,13 @@ def main():
                     bg, anim = backgrounds[bg_i][1], backgrounds[bg_i][2]
                     save_stadium_index(bg_i)
                 if key == pygame.K_TAB:
-                    state = "controls"
+                    volta_controls, state = state, "controls"
+                if key == pygame.K_o and state == "menu":
+                    state, opc_sel, msg = "opcoes", 0, ""
+                if key == pygame.K_p:                                   # power-ups ligados/desligados
+                    powerups_on = not powerups_on
+                    save_powerups(powerups_on)
+                    msg = "Power-ups ligados." if powerups_on else "Modo sem power-ups."
                 if key == pygame.K_t:                                   # trocar o clima
                     clima_modo = cl.MODOS[(cl.MODOS.index(clima_modo) + 1) % len(cl.MODOS)]
                 if key == pygame.K_x:
@@ -2217,19 +2437,49 @@ def main():
                     nivel = 1
                     m = nova_partida(mode, nivel)
                     state, msg = "game", ""
+                if key == pygame.K_l and (conn is None or not conta):
+                    msg = "Entra numa conta (tecla N) para usar a loja."
                 if key in (pygame.K_h, pygame.K_e, pygame.K_n) and conn is None:
                     msg = "Base de dados indisponível."
                 elif key == pygame.K_n:
                     state, nome_txt, nome_erro = "nome", "", ""
+                elif key == pygame.K_l and conn is not None and conta:
+                    state, loja_cat, loja_sel, loja_msg = "loja", "camisola", 0, ""
+                    moedas = loja.saldo(conn, conta[0])
                 elif key == pygame.K_h and conta:
                     hist, state = bd.ler_historico(conn, conta[0]), "historico"
                 elif key == pygame.K_e and conta:
                     est, top, state = bd.ler_estatisticas(conn, conta[0]), bd.ranking(conn), "estatisticas"
                 if key not in teclas_menu and e.type == pygame.KEYDOWN and e.unicode.isprintable() and e.unicode:
                     msg = "Tecla inválida! Usa as teclas do menu."
+            elif state == "loja":
+                itens = loja.listar(conn, conta[0], loja_cat)
+                if key == pygame.K_ESCAPE:
+                    state, pts = "menu", None
+                elif key in (pygame.K_TAB, pygame.K_LEFT, pygame.K_RIGHT):
+                    loja_cat = "bola" if loja_cat == "camisola" else "camisola"
+                    loja_sel, loja_msg = 0, ""
+                elif key in (pygame.K_UP, pygame.K_DOWN):
+                    loja_sel = (loja_sel + (1 if key == pygame.K_DOWN else -1)) % len(itens)
+                    loja_msg = ""
+                elif key == pygame.K_RETURN:
+                    escolhido = itens[loja_sel]
+                    try:
+                        if escolhido["estado"] == "comprar":
+                            ok, loja_msg = loja.comprar(conn, conta[0], loja_cat, escolhido["id"])
+                            if ok:
+                                loja.equipar(conn, conta[0], loja_cat, escolhido["id"])
+                        elif escolhido["estado"] == "teu":
+                            ok, loja_msg = loja.equipar(conn, conta[0], loja_cat, escolhido["id"])
+                        else:
+                            loja_msg = "Já estás a usar este item."
+                        moedas = loja.saldo(conn, conta[0])
+                    except Exception as erro:
+                        loja_msg = "Erro na loja, tenta outra vez."
+                        print("Erro na loja:", erro)
             elif state == "controls":
                 if key in (pygame.K_ESCAPE, pygame.K_TAB, pygame.K_RETURN):
-                    state = "menu"
+                    state, volta_controls = volta_controls, "menu"
             elif state in ("historico", "estatisticas"):
                 if key in (pygame.K_ESCAPE, pygame.K_RETURN):
                     state = "menu"
@@ -2256,40 +2506,60 @@ def main():
                         modo_txt = {1: "vs Bot", 2: "2 jogadores", 3: "Competitivo"}[m.mode]
                         resumo = bd.guardar_partida(conn, conta[0], modo_txt, m.nomes[1], m.score[0], m.score[1],
                                                     m.nivel if m.mode == 3 else None)
+                        resumo["moedas"] = loja.premiar_partida(conn, conta[0], resumo["resultado"], m.score[0], modo_txt,
+                                                               m.nivel if m.mode == 3 else None)
                         bd.exportar_txt(conn)
                         pts = None
                     except Exception as erro:
                         print("Não foi possível guardar a partida:", erro)
 
-        if state in ("menu", "controls", "game", "over", "nome", "historico", "estatisticas"):
+        if state in ("menu", "controls", "game", "over", "nome", "historico", "estatisticas", "loja", "opcoes"):
             low.blit(bg, (0, 0))
             if anim:
                 run_anim(anim, low, tick)
 
         if state == "menu":
-            painel(low, 30, 5, LW - 60, 116, 150)
-            ptext(low, fn["big"], "HEAD BALL", LW // 2, 18, (255, 230, 80))
+            painel(low, 30, 3, LW - 60, 128, 160)
+            ptext(low, fn["big"], "HEAD BALL", LW // 2, 15, (255, 230, 80))
             if conta:
                 if pts is None:
                     pts = bd.ler_estatisticas(conn, conta[0])["pontos"]
-                ptext(low, fn["sm"], f"Jogador: {conta[1]}   ·   {pts} pontos", LW // 2, 35, (150, 230, 160))
+                    moedas = loja.saldo(conn, conta[0])
+                ptext(low, fn["sm"], f"{conta[1]}  ·  {pts} pontos  ·  {moedas} moedas", LW // 2, 30, (150, 230, 160))
             else:
-                ptext(low, fn["sm"], "cabeças da webcam", LW // 2, 35, (160, 200, 255))
-            nome_clima = "Aleatório" if clima_modo == "aleatorio" else cl.NOMES[clima_modo]
-            items = ["1  vs Bot        2  2 jogadores", f"3  Competitivo     T  clima: {nome_clima}",
-                     "H  histórico     E  estatísticas", f"N  mudar jogador   B  {backgrounds[bg_i][0]}",
-                     "C / V  fotos     X  apagar fotos", "TAB controlos  F11 ecrã inteiro  ESC sair"]
-            for i, t in enumerate(items):
-                ptext(low, fn["menu"], t, LW // 2, 47 + i * 11)
+                ptext(low, fn["sm"], "cabeças da webcam", LW // 2, 30, (160, 200, 255))
+            for i, (t, _) in enumerate(MENU_PRINCIPAL):
+                y = 44 + i * 10
+                if i == menu_sel:
+                    pygame.draw.rect(low, (60, 70, 130), (LW // 2 - 50, y - 5, 100, 10))
+                ptext(low, fn["menu"], t, LW // 2, y, WHITE if i == menu_sel else (170, 180, 215), shadow=(i == menu_sel))
             if msg:
                 mm = msg if len(msg) <= 60 else msg[:59] + "…"
-                ptext(low, fn["sm"], mm, LW // 2, 113, (255, 240, 120))
+                ptext(low, fn["sm"], mm, LW // 2, 125, (255, 240, 120))
+            else:
+                ptext(low, fn["sm"], "setas + ENTER", LW // 2, 124, (140, 150, 190))
             gl = I(GROUND)
             for i, cx in enumerate((LW // 2 - 62, LW // 2 + 62)):
                 heads_draw.append((heads[i], cx * PX, (gl - 14) * PX, False))
                 ptext(low, fn["sm"], (conta[1] if conta else "J1") if i == 0 else "J2 / BOT", cx, gl + 9)
             if pads.short_status():
                 ptext(low, fn["sm"], pads.short_status(), LW // 2, gl + 9, (150, 230, 160))
+
+        elif state == "opcoes":
+            painel(low, 30, 3, LW - 60, 128, 190)
+            ptext(low, fn["big"], "OPÇÕES", LW // 2, 14, (255, 230, 80))
+            valores = {"Clima": "Aleatório" if clima_modo == "aleatorio" else cl.NOMES[clima_modo],
+                       "Power-ups": "ligados" if powerups_on else "desligados", "Estádio": backgrounds[bg_i][0]}
+            for i, (t, _) in enumerate(OPCOES):
+                y = 30 + i * 10
+                if i == opc_sel:
+                    pygame.draw.rect(low, (60, 70, 130), (40, y - 5, LW - 80, 10))
+                cor = WHITE if i == opc_sel else (170, 180, 215)
+                ptext(low, fn["sm"], t, 46, y, cor, align="left", shadow=False)
+                if t in valores:
+                    ptext(low, fn["sm"], valores[t], LW - 46, y, (255, 230, 80), align="right", shadow=False)
+            mm = (msg if len(msg) <= 60 else msg[:59] + "…") if msg else "ENTER muda   ESC volta"
+            ptext(low, fn["sm"], mm, LW // 2, 125, (255, 240, 120) if msg else (140, 150, 190))
 
         elif state == "nome":
             draw_nome(low, fn, nome_txt, nome_erro, tick)
@@ -2300,6 +2570,9 @@ def main():
         elif state == "estatisticas":
             draw_estatisticas(low, fn, conta[1], est, top)
 
+        elif state == "loja":
+            draw_loja(low, fn, moedas, loja_cat, loja.listar(conn, conta[0], loja_cat), loja_sel, loja_msg, heads[0], heads_draw, tick)
+
         elif state == "controls":
             draw_controls(low, fn, pads)
 
@@ -2308,7 +2581,7 @@ def main():
             draw_powerups(low, fn, m, tick)
             draw_player(low, m.p1)
             draw_player(low, m.p2)
-            draw_ball(low, m.ball)
+            draw_ball(low, m.ball, m.bola)
             update_draw_particles(low, m.parts)
             draw_clima_frente(low, m, tick)
             ptext(low, fn["sm"], "Clima: " + cl.NOMES[m.clima["atual"]], 6, 32, (200, 220, 255), align="left")
@@ -2344,7 +2617,8 @@ def main():
                     res = {"V": "GANHASTE!", "E": "EMPATE!", "D": "PERDESTE!"}[r]
                 ptext(low, fn["big"], res, cx, 57, (255, 230, 80))
                 if resumo and resumo.get("pontos") is not None:
-                    ptext(low, fn["mid"], f"+{resumo['pontos']} pontos para {m.nomes[0]}", cx, 74, (150, 230, 160))
+                    extra = f"  ·  +{resumo['moedas']} moedas" if resumo.get("moedas") else f" para {m.nomes[0]}"
+                    ptext(low, fn["mid"], f"+{resumo['pontos']} pontos{extra}", cx, 74, (150, 230, 160))
                 if m.mode == 3 and r == "V":
                     ptext(low, fn["sm"], f"Nível {m.nivel} superado!", cx, 87)
                     ptext(low, fn["sm"], f"ENTER = nível {m.nivel + 1}    ESC = menu", cx, 98)

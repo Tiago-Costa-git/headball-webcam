@@ -1,0 +1,2 @@
+data;jogador;modo;adversario;golos_marcados;golos_sofridos;resultado;pontos
+2026-12-07 11:12;TESTE;vs Bot;Bot;6;8;D;0
